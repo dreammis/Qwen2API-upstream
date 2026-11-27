@@ -119,6 +119,8 @@ class Account {
 
         // 按邮箱去重的按需令牌刷新锁，防止高并发请求重复打向 auth.qwen.ai
         this._tokenRefreshPromises = new Map()
+        // 后台温和补登定时器（用于启动期为避免触发登录频控而延后登录的账号）
+        this.pendingBackfillInterval = null
 
         // Keep the init promise so debug methods can await readiness
         this._initPromise = this._initialize()
@@ -164,6 +166,10 @@ class Account {
         }
         if (!Array.isArray(this.accountTokens) || this.accountTokens.length === 0) {
             return '没有可用的账户，请在管理面板中添加账户'
+        }
+        const hasReadyAccount = this.accountTokens.some(acc => Boolean(acc.token || acc.refreshToken))
+        if (!hasReadyAccount) {
+            return '暂无已完成认证的可用账户，系统正在后台退避重登，请稍后重试'
         }
         return null
     }
@@ -217,7 +223,11 @@ class Account {
             // 设置cli定时器 每天00:00:00刷新请求次数
             this._setupDailyResetTimer()
 
-            logger.success(`成功加载 ${this.accountTokens.length} 个账户`, 'ACCOUNT')
+            // 若有账号在启动期因防限流未完成初始登录，在后台低频温和补齐
+            this._schedulePendingAccountBackfill()
+
+            const readyCount = this.accountTokens.filter(acc => Boolean(acc.token)).length
+            logger.success(`成功加载 ${this.accountTokens.length} 个账户（其中 ${readyCount} 个立即可用）`, 'ACCOUNT')
         } catch (error) {
             logger.error('加载账户令牌失败', 'ACCOUNT', '', error)
             this.accountTokens = []
@@ -443,60 +453,154 @@ class Account {
     /**
      * 验证和清理无效令牌
      * 新版 v2 认证签发的 access_token 带 type='access_token'（15 分钟有效）及 refresh_token（30 天有效）。
-     * 启动时若令牌已过期或为旧版 v1 令牌，优先用 refreshToken 无感续期，否则回退 v2 密码登录并落盘持久化。
+     * 策略：
+     * 1. 已持有有效 v2 access_token 的账户直接就绪；
+     * 2. 持有有效 refresh_token 的账户优先走无感续期（不占密码 signin 频控额度）；
+     * 3. 仅剩无 refresh_token 的账户才走密码登录：启动期单批最多登录 4 个、间隔 1.5 秒，
+     *    一旦触发上游 WAF/频控立即熔断，并将未登录账户保留在列表中由后台低频温和补齐，避免自锤把出口 IP 打进惩罚期。
      * @private
      */
     async _validateAndCleanTokens() {
-        const validAccounts = []
         const refreshedAccounts = []
+        const needPasswordLogin = []
 
-        for (let i = 0; i < this.accountTokens.length; i++) {
-            const account = this.accountTokens[i]
+        // 第一阶段：校验已有 v2 token，并优先用 refresh_token 无感续期
+        for (const account of this.accountTokens) {
             if (account.token && this.tokenManager.isV2AccessToken(account.token)) {
-                validAccounts.push(account)
                 continue
             }
 
-            const hasRefreshToken = Boolean(account.refreshToken && this.tokenManager.validateToken(account.refreshToken))
-            const hasCredentials = Boolean(account.email && account.password)
-            if (!hasRefreshToken && !hasCredentials) {
-                continue
+            if (account.refreshToken && this.tokenManager.validateToken(account.refreshToken)) {
+                logger.info(`令牌已过期，使用 refresh_token 无感续期: ${account.email}`, 'TOKEN', '🔄')
+                const session = await this.tokenManager.refreshByRefreshToken(account.refreshToken, account)
+                if (session && session.token) {
+                    Object.assign(account, {
+                        token: session.token,
+                        expires: session.expires,
+                        refreshToken: session.refreshToken || account.refreshToken,
+                        refreshExpires: session.refreshExpires || account.refreshExpires || null
+                    })
+                    refreshedAccounts.push(account)
+                    await this._delay(jitter(200))
+                    continue
+                }
             }
 
-            logger.info(
-                `令牌${account.token ? '已过期或为旧版格式' : '缺失'}，尝试${hasRefreshToken ? '无感续期' : '重新登录'}: ${account.email}`,
-                'TOKEN',
-                '🔄'
-            )
-
-            let updatedAccount = await this.tokenManager.refreshToken(account)
-            // 偶发网络/限流抖动时短暂退避重试一次，避免启动丢账号
-            if (!updatedAccount && hasCredentials) {
-                await this._delay(jitter(1500))
-                updatedAccount = await this.tokenManager.refreshToken(account)
+            // 旧版 v1 token 或已过期 token 清空，避免被轮询器误当成有效凭证发出 401 请求
+            if (account.token && !this.tokenManager.isV2AccessToken(account.token)) {
+                account.token = ''
             }
-
-            if (updatedAccount && updatedAccount.token) {
-                Object.assign(account, {
-                    token: updatedAccount.token,
-                    expires: updatedAccount.expires,
-                    refreshToken: updatedAccount.refreshToken || null,
-                    refreshExpires: updatedAccount.refreshExpires || null
-                })
-                validAccounts.push(account)
-                refreshedAccounts.push(account)
-            }
-
-            // 错峰间隔，避免 20 个账号在启动瞬间并发登录触发 auth.qwen.ai 限流
-            if (i + 1 < this.accountTokens.length) {
-                await this._delay(jitter(350))
+            if (account.email && account.password) {
+                needPasswordLogin.push(account)
             }
         }
 
-        this.accountTokens = validAccounts
+        // 第二阶段：启动期温和密码登录（每批上限 4 个，遇限流立即熔断）
+        const STARTUP_PASSWORD_LOGIN_LIMIT = 4
+        const startupBatch = needPasswordLogin.slice(0, STARTUP_PASSWORD_LOGIN_LIMIT)
+        for (let i = 0; i < startupBatch.length; i++) {
+            if (this.tokenManager.isSigninBackedOff()) {
+                logger.warn('启动期密码登录触发上游频控熔断，剩余账号将转入后台温和补登', 'TOKEN')
+                break
+            }
+            const account = startupBatch[i]
+            logger.info(`尝试 v2 密码登录: ${account.email}`, 'TOKEN', '🔄')
+            const session = await this.tokenManager.loginSession(account.email, account.password, account)
+            if (session && session.token) {
+                Object.assign(account, {
+                    token: session.token,
+                    expires: session.expires,
+                    refreshToken: session.refreshToken || null,
+                    refreshExpires: session.refreshExpires || null
+                })
+                refreshedAccounts.push(account)
+            } else if (this.tokenManager.lastAuthRateLimited) {
+                logger.warn('检测到上游认证限流，停止本轮启动登录，避免出口 IP 持续受罚', 'TOKEN')
+                break
+            }
+
+            if (i + 1 < startupBatch.length) {
+                await this._delay(jitter(1500))
+            }
+        }
+
+        const pendingCount = this.accountTokens.filter(acc => !acc.token && acc.email && acc.password).length
+        if (pendingCount > 0) {
+            logger.info(`当前有 ${pendingCount} 个账户暂缓初始登录，将在后台分批温和补齐`, 'TOKEN')
+        }
+
+        // 只过滤既无有效令牌又无邮箱密码的无效记录；保留待补登账号以维持完整账号池视图
+        this.accountTokens = this.accountTokens.filter(acc => Boolean(acc.token || (acc.email && acc.password)))
 
         if (refreshedAccounts.length > 0 && config.dataSaveMode !== 'none') {
             await this._saveUpdatedAccounts(refreshedAccounts)
+        }
+    }
+
+    /**
+     * 后台低频补登定时器：每 4 分钟为尚未拿到 refreshToken 的账号温和补登最多 3 个（间隔 3 秒）
+     * 全部账号补齐后自动停止定时器。
+     * @private
+     */
+    _schedulePendingAccountBackfill() {
+        if (this.pendingBackfillInterval) {
+            clearInterval(this.pendingBackfillInterval)
+            this.pendingBackfillInterval = null
+        }
+
+        const hasPending = () => this.accountTokens.some(acc => !acc.token && acc.email && acc.password)
+        if (!hasPending()) return
+
+        const BACKFILL_INTERVAL_MS = 4 * 60 * 1000
+        const BATCH_LIMIT = 3
+
+        this.pendingBackfillInterval = setInterval(async () => {
+            if (!hasPending()) {
+                clearInterval(this.pendingBackfillInterval)
+                this.pendingBackfillInterval = null
+                logger.success('所有暂缓账户已完成后台补登', 'TOKEN')
+                return
+            }
+
+            if (this.tokenManager.isSigninBackedOff()) {
+                return
+            }
+
+            const pending = this.accountTokens
+                .filter(acc => !acc.token && acc.email && acc.password)
+                .slice(0, BATCH_LIMIT)
+
+            const newlyLoggedIn = []
+            for (let i = 0; i < pending.length; i++) {
+                const account = pending[i]
+                const session = await this.tokenManager.loginSession(account.email, account.password, account)
+                if (session && session.token) {
+                    Object.assign(account, {
+                        token: session.token,
+                        expires: session.expires,
+                        refreshToken: session.refreshToken || null,
+                        refreshExpires: session.refreshExpires || null
+                    })
+                    newlyLoggedIn.push(account)
+                } else if (this.tokenManager.lastAuthRateLimited) {
+                    break
+                }
+                if (i + 1 < pending.length) {
+                    await this._delay(jitter(3000))
+                }
+            }
+
+            if (newlyLoggedIn.length > 0) {
+                this.accountRotator.setAccounts(this.accountTokens)
+                if (config.dataSaveMode !== 'none') {
+                    await this._saveUpdatedAccounts(newlyLoggedIn)
+                }
+                const readyCount = this.accountTokens.filter(acc => Boolean(acc.token)).length
+                logger.success(`后台补登成功 ${newlyLoggedIn.length} 个账户（当前可用 ${readyCount}/${this.accountTokens.length}）`, 'TOKEN')
+            }
+        }, BACKFILL_INTERVAL_MS)
+        if (typeof this.pendingBackfillInterval.unref === 'function') {
+            this.pendingBackfillInterval.unref()
         }
     }
 
@@ -1218,6 +1322,11 @@ class Account {
         if (this.refreshInterval) {
             clearInterval(this.refreshInterval)
             this.refreshInterval = null
+        }
+
+        if (this.pendingBackfillInterval) {
+            clearInterval(this.pendingBackfillInterval)
+            this.pendingBackfillInterval = null
         }
 
         // 清理CLI请求次数重置定时器

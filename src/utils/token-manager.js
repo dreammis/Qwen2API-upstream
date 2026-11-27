@@ -26,6 +26,27 @@ const extractCookieValue = (setCookieHeader, name) => {
 }
 
 /**
+ * 判断认证响应或错误是否触发了上游阿里云 WAF / 限流拦截
+ * @param {Object|null} response
+ * @param {Object|null} error
+ * @returns {boolean}
+ */
+const isAuthRateLimitedOrWaf = (response, error = null) => {
+    const status = response?.status || error?.response?.status
+    if (status === 429) return true
+    const data = response?.data ?? error?.response?.data
+    if (typeof data === 'string') {
+        return /aliyun_waf|FAIL_SYS_USER_VALIDATE|RGV587|\/punish\?|<title>405<\/title>/i.test(data)
+    }
+    if (data && typeof data === 'object') {
+        const code = String(data?.data?.code || data?.code || '')
+        const ret = Array.isArray(data.ret) ? data.ret.join(',') : ''
+        return /Too_Many_Requests|FAIL_SYS_USER_VALIDATE|RGV587/i.test(`${code},${ret}`)
+    }
+    return false
+}
+
+/**
  * 令牌管理器
  * 适配 Qwen v2 双令牌认证（auth.qwen.ai：15分钟 access_token + 30天 refresh_token）
  * 负责令牌的获取、验证、无感续期与密码兜底重登
@@ -36,6 +57,17 @@ class TokenManager {
         this.defaultHeaders = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
         }
+        // 密码登录触发阿里云 WAF / 限流后的退避截止时间戳，防止短时间内连续撞墙导致出口 IP 被长时惩罚
+        this.signinBackoffUntil = 0
+        this.lastAuthRateLimited = false
+    }
+
+    /**
+     * 当前是否处于密码登录退避期（仅限制 signin，不影响 refresh_token 续期）
+     * @returns {boolean}
+     */
+    isSigninBackedOff() {
+        return Date.now() < this.signinBackoffUntil
     }
 
     /**
@@ -144,6 +176,14 @@ class TokenManager {
      * @returns {Promise<{ token: string, expires: number, refreshToken: string|null, refreshExpires: number|null }|null>}
      */
     async loginSession(email, password, account) {
+        if (this.isSigninBackedOff()) {
+            const remainSec = Math.max(1, Math.ceil((this.signinBackoffUntil - Date.now()) / 1000))
+            this.lastAuthRateLimited = true
+            logger.warn(`${email} 跳过密码登录：上游认证处于限流退避期（剩余 ${remainSec} 秒）`, 'AUTH')
+            return null
+        }
+
+        this.lastAuthRateLimited = false
         try {
             const proxyAgent = getProxyAgent(account)
             const requestConfig = {
@@ -161,6 +201,13 @@ class TokenManager {
                 password: sha256Encrypt(password)
             }, requestConfig)
 
+            if (isAuthRateLimitedOrWaf(response)) {
+                this.lastAuthRateLimited = true
+                this.signinBackoffUntil = Date.now() + 3 * 60 * 1000
+                logger.warn(`${email} 登录触发上游 WAF/频控拦截，暂停密码登录 3 分钟避免持续撞墙`, 'AUTH')
+                return null
+            }
+
             if (response.data && response.data.success === false) {
                 const errCode = response.data?.data?.code || 'unknown'
                 const errDetails = response.data?.data?.details || response.data?.message || '未知业务错误'
@@ -170,6 +217,8 @@ class TokenManager {
 
             const session = this._extractSessionFromResponse(response)
             if (session) {
+                this.signinBackoffUntil = 0
+                this.lastAuthRateLimited = false
                 // 不在日志输出明文 JWT，避免凭据泄露
                 logger.success(`${email} 登录成功 (refresh_token: ${session.refreshToken ? '已获取' : '无'})`, 'AUTH')
                 return session
@@ -178,6 +227,12 @@ class TokenManager {
             logger.error(`${email} 登录响应缺少有效令牌`, 'AUTH')
             return null
         } catch (error) {
+            if (isAuthRateLimitedOrWaf(error.response, error)) {
+                this.lastAuthRateLimited = true
+                this.signinBackoffUntil = Date.now() + 3 * 60 * 1000
+                logger.warn(`${email} 登录触发上游限流 (${error.response?.status || 'waf'})，暂停密码登录 3 分钟`, 'AUTH')
+                return null
+            }
             if (error.response) {
                 logger.error(`${email} 登录失败 (${error.response.status})`, 'AUTH', '', error)
             } else if (error.request) {

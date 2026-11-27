@@ -1301,10 +1301,14 @@ const handleNonStreamResponse = async (res, response, enable_thinking, enable_we
     } catch (error) {
         logger.error('非流式聊天处理错误', 'CHAT', '', error)
         if (!res.headersSent) {
-            res.status(502).json({
+            const isWaf = error.code === 'upstream_waf_challenge'
+            if (isWaf) {
+                res.set('Retry-After', '30')
+            }
+            res.status(isWaf ? 503 : 502).json({
                 error: {
                     message: error.publicMessage || '上游响应处理失败',
-                    type: 'upstream_error',
+                    type: isWaf ? 'upstream_unavailable' : 'upstream_error',
                     code: error.code || 'upstream_error'
                 }
             })
@@ -1325,7 +1329,8 @@ const handleChatCompletion = async (req, res) => {
     const enable_web_search = req.enable_web_search
 
     try {
-        const response_data = await sendChatRequest(req.body)
+        const requestOptions = req.upload_account ? { currentAccount: req.upload_account } : {}
+        const response_data = await sendChatRequest(req.body, requestOptions)
 
         if (!response_data.status || !response_data.response) {
             res.status(500)
@@ -1365,10 +1370,12 @@ const handleChatCompletion = async (req, res) => {
 
     } catch (error) {
         logger.error('聊天处理错误', 'CHAT', '', error)
-        res.status(500)
-            .json({
-                error: "Invalid token, request failed"
-            })
+        if (!res.headersSent) {
+            res.status(500)
+                .json({
+                    error: "Invalid token, request failed"
+                })
+        }
     }
 }
 

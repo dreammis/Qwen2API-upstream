@@ -210,3 +210,53 @@ test('accountManager.ensureValidToken deduplicates concurrent refreshes for the 
     accountManager.refreshAccountToken = originalRefresh
   }
 })
+
+test('TokenManager backs off password signin on aliyun_waf HTML without blocking refresh_token', async () => {
+  const originalPost = axios.post
+  const originalGet = axios.get
+  const now = Math.floor(Date.now() / 1000)
+  const freshAccess = makeJwt({ id: 'w1', type: 'access_token', iat: now, exp: now + 900 })
+  const validRefresh = makeJwt({ id: 'w1', jti: 'r1', type: 'refresh_token', iat: now, exp: now + 86400 })
+
+  let postCalls = 0
+  let getCalls = 0
+  axios.post = async () => {
+    postCalls++
+    return {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+      data: '<!doctype html><meta name="aliyun_waf_aa" content="abc">'
+    }
+  }
+  axios.get = async () => {
+    getCalls++
+    return {
+      status: 200,
+      headers: {},
+      data: { success: true, data: { access_token: freshAccess, refresh_token: validRefresh } }
+    }
+  }
+
+  try {
+    const tm = new TokenManager()
+    const first = await tm.loginSession('a@example.com', 'pw', { email: 'a@example.com' })
+    assert.equal(first, null)
+    assert.equal(tm.isSigninBackedOff(), true)
+    assert.equal(postCalls, 1)
+
+    // 退避期内再次 signin 必须直接短路，不再锤击上游
+    const second = await tm.loginSession('b@example.com', 'pw', { email: 'b@example.com' })
+    assert.equal(second, null)
+    assert.equal(postCalls, 1)
+
+    // 但 refresh_token 无感续期不受 signin 退避影响
+    const refreshed = await tm.refreshByRefreshToken(validRefresh, { email: 'a@example.com' })
+    assert.ok(refreshed)
+    assert.equal(refreshed.token, freshAccess)
+    assert.equal(getCalls, 1)
+  } finally {
+    axios.post = originalPost
+    axios.get = originalGet
+  }
+})
+

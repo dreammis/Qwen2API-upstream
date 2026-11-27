@@ -138,7 +138,7 @@ const buildNormalizedMediaItem = (mediaType, url) => {
  * @param {object} imgCacheManager - 图片缓存管理器
  * @returns {Promise<object|null>} 规范化后的媒体内容项
  */
-const normalizeMediaContentItem = async (item, imgCacheManager) => {
+const normalizeMediaContentItem = async (item, imgCacheManager, mediaContext = null) => {
     const mediaDescriptor = getMediaDescriptor(item)
     if (!mediaDescriptor?.url) {
         return null
@@ -166,9 +166,14 @@ const normalizeMediaContentItem = async (item, imgCacheManager) => {
         }
 
         const buffer = Buffer.from(base64Content, 'base64')
-        const uploadAccount = typeof accountManager.getFreshAccount === 'function'
-            ? await accountManager.getFreshAccount()
-            : accountManager.getAccount()
+        // 若同一请求已选定上传账号则复用，避免多图与后续聊天错配不同账号的私有 OSS 链接
+        const uploadAccount = mediaContext?.account
+            || (typeof accountManager.getFreshAccount === 'function'
+                ? await accountManager.getFreshAccount()
+                : accountManager.getAccount())
+        if (mediaContext && uploadAccount && !mediaContext.account) {
+            mediaContext.account = uploadAccount
+        }
         const uploadResult = await uploadFileToQwenOss(buffer, filename, uploadAccount ? uploadAccount.token : null, uploadAccount)
 
         if (!uploadResult || uploadResult.status !== 200) {
@@ -321,7 +326,7 @@ const formatHistoryMessages = (messages) => {
  * @param {string} chat_type - 聊天类型
  * @returns {Promise<Array>} 解析后的消息数组
  */
-const parserMessages = async (messages, thinking_config, chat_type) => {
+const parserMessages = async (messages, thinking_config, chat_type, mediaContext = null) => {
     try {
         const feature_config = thinking_config
         const imgCacheManager = new CacheManager()
@@ -329,7 +334,7 @@ const parserMessages = async (messages, thinking_config, chat_type) => {
         // 如果只有一条消息,使用原有逻辑处理（不标注角色）
         if (messages.length <= 1) {
             logger.network('单条消息，使用原格式处理', 'PARSER')
-            return await processOriginalLogic(messages, thinking_config, chat_type, imgCacheManager)
+            return await processOriginalLogic(messages, thinking_config, chat_type, imgCacheManager, mediaContext)
         }
 
         // 多条消息的情况:分离历史消息和最后一条消息
@@ -353,7 +358,7 @@ const parserMessages = async (messages, thinking_config, chat_type) => {
                 if (item.type === 'text') {
                     lastMessageText += item.text || ''
                 } else if (isMediaContentItem(item)) {
-                    const normalizedMediaItem = await normalizeMediaContentItem(item, imgCacheManager)
+                    const normalizedMediaItem = await normalizeMediaContentItem(item, imgCacheManager, mediaContext)
                     if (normalizedMediaItem) {
                         finalContent.push(normalizedMediaItem)
                     }
@@ -434,7 +439,7 @@ const parserMessages = async (messages, thinking_config, chat_type) => {
  * @param {object} imgCacheManager - 图片缓存管理器
  * @returns {Promise<Array>} 处理后的消息数组
  */
-const processOriginalLogic = async (messages, thinking_config, chat_type, imgCacheManager) => {
+const processOriginalLogic = async (messages, thinking_config, chat_type, imgCacheManager, mediaContext = null) => {
     const feature_config = thinking_config
 
     for (let message of messages) {
@@ -452,7 +457,7 @@ const processOriginalLogic = async (messages, thinking_config, chat_type, imgCac
 
             for (let item of message.content) {
                 if (isMediaContentItem(item)) {
-                    const normalizedMediaItem = await normalizeMediaContentItem(item, imgCacheManager)
+                    const normalizedMediaItem = await normalizeMediaContentItem(item, imgCacheManager, mediaContext)
                     if (normalizedMediaItem) {
                         newContent.push(normalizedMediaItem)
                     }

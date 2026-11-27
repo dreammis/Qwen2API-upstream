@@ -128,8 +128,12 @@ const processRequestBody = async (req, res, next) => {
       req.allowed_tool_names = []
     }
 
-    // 处理 messages 参数 : 消息历史（返回 OpenAI 格式消息数组）
-    const parsedMessages = await parserMessages(preparedMessages, thinkingConfig, chatType)
+    // 处理 messages 参数 : 消息历史（返回 OpenAI 格式消息数组），并记录图片上传所用账号供后续聊天复用
+    const mediaContext = { account: null }
+    const parsedMessages = await parserMessages(preparedMessages, thinkingConfig, chatType, mediaContext)
+    if (mediaContext.account) {
+      req.upload_account = mediaContext.account
+    }
 
     // 将解析后的消息填充到 React UI 格式的消息对象中
     // 取最后一条用户消息作为主消息内容，历史消息通过 content 传递
