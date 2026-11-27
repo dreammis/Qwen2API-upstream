@@ -7,6 +7,11 @@
 const config = require('../config/index.js')
 const { getTimezoneHeader } = require('./tools')
 
+// chat.qwen.ai 前端版本（FE Version）：请求头 Version 需与线上前端保持一致，
+// 否则 /api/v2/chat/completions 可能返回 Bad_Request；优先读取环境变量 QWEN_WEB_VERSION。
+const DEFAULT_QWEN_WEB_VERSION = '0.3.54'
+const getQwenWebVersion = () => config.qwenWebVersion || DEFAULT_QWEN_WEB_VERSION
+
 // Chrome version pool — small set to avoid identical UA across all accounts
 const CHROME_VERSIONS = ['149.0.0.0', '148.0.0.0', '147.0.0.0', '146.0.0.0']
 
@@ -90,7 +95,23 @@ const LEGACY_UA = LEGACY_HEADERS['user-agent']
  * @param {Object} [options.extra] - Additional headers to merge
  * @returns {Object} Complete headers object
  */
+function mergeExtraHeaders(headers, extra) {
+    if (!extra || typeof extra !== 'object') return headers
+    for (const [key, value] of Object.entries(extra)) {
+        // 避免出现 Authorization / authorization 等大小写重复头
+        const lower = key.toLowerCase()
+        for (const existingKey of Object.keys(headers)) {
+            if (existingKey !== key && existingKey.toLowerCase() === lower) {
+                delete headers[existingKey]
+            }
+        }
+        headers[key] = value
+    }
+    return headers
+}
+
 function buildRequestHeaders(account, options = {}) {
+    const webVersion = getQwenWebVersion()
     // Feature flag gate: revert to legacy static headers
     if (!config.antidetectTier1Enabled) {
         const headers = {
@@ -99,7 +120,7 @@ function buildRequestHeaders(account, options = {}) {
             'accept': options.accept || 'application/json',
             'accept-encoding': 'gzip, deflate, br, zstd',
             'source': 'web',
-            'version': '0.2.81',
+            'Version': webVersion,
             'timezone': getTimezoneHeader(),
             'connection': 'keep-alive',
             'sec-fetch-dest': 'empty',
@@ -116,9 +137,10 @@ function buildRequestHeaders(account, options = {}) {
             if (options.ssxmodItna) cookieParts.push(`ssxmod_itna=${options.ssxmodItna}`)
             if (options.ssxmodItna2) cookieParts.push(`ssxmod_itna2=${options.ssxmodItna2}`)
             headers['cookie'] = cookieParts.join(';')
+            // FE 0.3.x 起 v2 接口硬校验 Bearer 鉴权（缺失则 Unauthorized）
+            headers['Authorization'] = options.token.startsWith('Bearer ') ? options.token : `Bearer ${options.token}`
         }
-        if (options.extra) Object.assign(headers, options.extra)
-        return headers
+        return mergeExtraHeaders(headers, options.extra)
     }
 
     const fp = account && account.fingerprint
@@ -144,7 +166,7 @@ function buildRequestHeaders(account, options = {}) {
         'accept': options.accept || 'application/json',
         'accept-encoding': 'gzip, deflate, br, zstd',
         'source': 'web',
-        'version': '0.2.81',
+        'Version': webVersion,
         'timezone': timezone,
         'connection': 'keep-alive',
         'sec-fetch-dest': 'empty',
@@ -163,11 +185,11 @@ function buildRequestHeaders(account, options = {}) {
         if (options.ssxmodItna) cookieParts.push(`ssxmod_itna=${options.ssxmodItna}`)
         if (options.ssxmodItna2) cookieParts.push(`ssxmod_itna2=${options.ssxmodItna2}`)
         headers['cookie'] = cookieParts.join(';')
+        // FE 0.3.x 起 v2 接口硬校验 Bearer 鉴权（缺失则 Unauthorized）
+        headers['Authorization'] = options.token.startsWith('Bearer ') ? options.token : `Bearer ${options.token}`
     }
 
-    if (options.extra) Object.assign(headers, options.extra)
-
-    return headers
+    return mergeExtraHeaders(headers, options.extra)
 }
 
 module.exports = {
@@ -176,6 +198,8 @@ module.exports = {
     buildSecChUa,
     platformToSecChUa,
     pickChromeVersion,
+    getQwenWebVersion,
+    DEFAULT_QWEN_WEB_VERSION,
     LEGACY_HEADERS,
     LEGACY_UA
 }

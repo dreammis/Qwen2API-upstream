@@ -1,47 +1,156 @@
 const axios = require('axios')
-const { sha256Encrypt, JwtDecode, jitter } = require('./tools')
+const { sha256Encrypt, JwtDecode, generateUUID, getTimezoneHeader, jitter } = require('./tools')
 const { logger } = require('./logger')
-const { getProxyAgent, getChatBaseUrl } = require('./proxy-helper')
-const { buildUserAgent } = require('./header-profile')
+const { getProxyAgent, getChatBaseUrl, getAuthBaseUrl } = require('./proxy-helper')
+const { buildUserAgent, getQwenWebVersion } = require('./header-profile')
+
+/**
+ * 从 Set-Cookie 响应头中兜底提取指定 Cookie 值
+ * @param {string|string[]|undefined} setCookieHeader
+ * @param {string} name
+ * @returns {string|null}
+ */
+const extractCookieValue = (setCookieHeader, name) => {
+    if (!setCookieHeader) return null
+    const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader]
+    const prefix = `${name}=`
+    for (const item of list) {
+        if (typeof item !== 'string') continue
+        const firstPart = item.split(';')[0].trim()
+        if (firstPart.startsWith(prefix)) {
+            const value = firstPart.slice(prefix.length).trim()
+            if (value) return value
+        }
+    }
+    return null
+}
 
 /**
  * 令牌管理器
- * 负责令牌的获取、验证、刷新等操作
+ * 适配 Qwen v2 双令牌认证（auth.qwen.ai：15分钟 access_token + 30天 refresh_token）
+ * 负责令牌的获取、验证、无感续期与密码兜底重登
  */
 class TokenManager {
     constructor() {
         // Legacy default; overridden per-account when fingerprint is available
         this.defaultHeaders = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0'
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
         }
     }
 
     /**
-     * 获取登录端点
+     * 获取 v2 登录端点
      * @returns {string} 登录端点URL
      */
     get loginEndpoint() {
-        return `${getChatBaseUrl()}/api/v1/auths/signin`
+        return `${getAuthBaseUrl()}/api/v2/auths/signin`
     }
 
     /**
-     * 用户登录获取令牌
+     * 获取 v2 刷新端点
+     * @returns {string} 刷新端点URL
+     */
+    get refreshEndpoint() {
+        return `${getAuthBaseUrl()}/api/v2/auths/refresh`
+    }
+
+    /**
+     * 构造符合 Qwen Web FE 0.3.x 的认证请求头
+     * 注意：auth.qwen.ai 强校验 timezone、Version、source、origin、x-request-origin，
+     * 缺少 timezone 会直接返回 Bad_Request (Invalid request header)。
+     * @param {Object} [account]
+     * @param {Object} [options]
+     * @returns {Object}
+     */
+    _buildAuthHeaders(account, options = {}) {
+        const chatBaseUrl = getChatBaseUrl()
+        const ua = (account && account.fingerprint)
+            ? buildUserAgent(account.fingerprint)
+            : this.defaultHeaders['User-Agent']
+        const language = (account && account.fingerprint && account.fingerprint.language) || 'zh-CN'
+        const acceptLanguage = language.includes('-')
+            ? `${language},${language.split('-')[0]};q=0.9`
+            : `${language},zh;q=0.9`
+
+        const headers = {
+            'accept': 'application/json, text/plain, */*',
+            'accept-language': acceptLanguage,
+            'content-type': 'application/json',
+            'origin': chatBaseUrl,
+            'referer': `${chatBaseUrl}${options.refererPath || '/auth'}`,
+            'source': 'web',
+            'Version': getQwenWebVersion(),
+            'timezone': getTimezoneHeader(),
+            'x-request-origin': chatBaseUrl,
+            'x-request-id': generateUUID(),
+            'User-Agent': ua
+        }
+
+        if (options.cookie) {
+            headers['cookie'] = options.cookie
+        }
+
+        return headers
+    }
+
+    /**
+     * 解析 v2 / 兼容旧版认证响应中的双令牌
+     * @param {Object} response - axios 响应对象
+     * @param {string|null} [fallbackRefreshToken] - 刷新接口未轮换 refresh_token 时沿用旧值
+     * @returns {{ token: string, expires: number, refreshToken: string|null, refreshExpires: number|null }|null}
+     */
+    _extractSessionFromResponse(response, fallbackRefreshToken = null) {
+        const body = response?.data
+        if (!body || typeof body !== 'object') {
+            return null
+        }
+
+        if (body.success === false) {
+            return null
+        }
+
+        const payload = (body.data && typeof body.data === 'object') ? body.data : body
+        const accessToken = payload.access_token || payload.token || body.token || null
+        if (!accessToken) {
+            return null
+        }
+
+        const decodedAccess = this.validateToken(accessToken)
+        if (!decodedAccess) {
+            return null
+        }
+
+        const refreshToken = payload.refresh_token
+            || body.refresh_token
+            || extractCookieValue(response?.headers?.['set-cookie'], 'refresh_token')
+            || fallbackRefreshToken
+            || null
+
+        const decodedRefresh = refreshToken ? this.validateToken(refreshToken) : null
+
+        return {
+            token: accessToken,
+            expires: decodedAccess.exp,
+            refreshToken,
+            refreshExpires: decodedRefresh ? decodedRefresh.exp : null
+        }
+    }
+
+    /**
+     * 用户密码登录获取完整双令牌会话（v2 认证）
      * @param {string} email - 邮箱
      * @param {string} password - 密码
-     * @param {Object} [account] - 账户对象（用于解析账号级代理；为空时回退到全局 PROXY_URL）
-     * @returns {Promise<string|null>} 令牌或null
+     * @param {Object} [account] - 账户对象（用于解析账号级代理与指纹）
+     * @returns {Promise<{ token: string, expires: number, refreshToken: string|null, refreshExpires: number|null }|null>}
      */
-    async login(email, password, account) {
+    async loginSession(email, password, account) {
         try {
             const proxyAgent = getProxyAgent(account)
-            // Use per-account fingerprint UA when available; fall back to legacy Edge UA
-            const ua = (account && account.fingerprint) ? buildUserAgent(account.fingerprint) : this.defaultHeaders['User-Agent']
             const requestConfig = {
-                headers: { 'User-Agent': ua },
-                timeout: 10000 // 10秒超时
+                headers: this._buildAuthHeaders(account, { refererPath: '/auth' }),
+                timeout: 15000
             }
 
-            // 添加代理配置
             if (proxyAgent) {
                 requestConfig.httpsAgent = proxyAgent
                 requestConfig.proxy = false
@@ -52,13 +161,22 @@ class TokenManager {
                 password: sha256Encrypt(password)
             }, requestConfig)
 
-            if (response.data && response.data.token) {
-                logger.success(`${email} 登录成功：${response.data.token}`, 'AUTH')
-                return response.data.token
-            } else {
-                logger.error(`${email} 登录响应缺少令牌`, 'AUTH')
+            if (response.data && response.data.success === false) {
+                const errCode = response.data?.data?.code || 'unknown'
+                const errDetails = response.data?.data?.details || response.data?.message || '未知业务错误'
+                logger.error(`${email} 登录被拒 (${errCode}): ${errDetails}`, 'AUTH')
                 return null
             }
+
+            const session = this._extractSessionFromResponse(response)
+            if (session) {
+                // 不在日志输出明文 JWT，避免凭据泄露
+                logger.success(`${email} 登录成功 (refresh_token: ${session.refreshToken ? '已获取' : '无'})`, 'AUTH')
+                return session
+            }
+
+            logger.error(`${email} 登录响应缺少有效令牌`, 'AUTH')
+            return null
         } catch (error) {
             if (error.response) {
                 logger.error(`${email} 登录失败 (${error.response.status})`, 'AUTH', '', error)
@@ -72,7 +190,78 @@ class TokenManager {
     }
 
     /**
-     * 验证令牌是否有效
+     * 用户登录获取令牌（向后兼容接口，返回 access_token 字符串）
+     * 若传入了 account 对象，会同步将 refreshToken / refreshExpires 写回该对象。
+     * @param {string} email - 邮箱
+     * @param {string} password - 密码
+     * @param {Object} [account] - 账户对象
+     * @returns {Promise<string|null>} access_token 或 null
+     */
+    async login(email, password, account) {
+        const session = await this.loginSession(email, password, account)
+        if (!session) {
+            return null
+        }
+
+        if (account && typeof account === 'object') {
+            account.refreshToken = session.refreshToken
+            account.refreshExpires = session.refreshExpires
+        }
+
+        return session.token
+    }
+
+    /**
+     * 使用 refresh_token 无感换取新的 access_token（避免频繁密码登录触发限流）
+     * @param {string} refreshToken - 30 天有效的 refresh_token
+     * @param {Object} [account] - 账户对象
+     * @returns {Promise<{ token: string, expires: number, refreshToken: string|null, refreshExpires: number|null }|null>}
+     */
+    async refreshByRefreshToken(refreshToken, account) {
+        if (!refreshToken) return null
+
+        const email = account?.email || 'unknown'
+        try {
+            const proxyAgent = getProxyAgent(account)
+            const requestConfig = {
+                headers: this._buildAuthHeaders(account, {
+                    refererPath: '/',
+                    cookie: `refresh_token=${refreshToken}`
+                }),
+                timeout: 15000
+            }
+
+            if (proxyAgent) {
+                requestConfig.httpsAgent = proxyAgent
+                requestConfig.proxy = false
+            }
+
+            const response = await axios.get(this.refreshEndpoint, requestConfig)
+
+            if (response.data && response.data.success === false) {
+                const errCode = response.data?.data?.code || 'unknown'
+                const errDetails = response.data?.data?.details || response.data?.message || '未知业务错误'
+                logger.warn(`${email} 使用 refresh_token 续期被拒 (${errCode}): ${errDetails}`, 'TOKEN')
+                return null
+            }
+
+            const session = this._extractSessionFromResponse(response, refreshToken)
+            if (!session) {
+                logger.warn(`${email} refresh_token 续期响应缺少有效令牌`, 'TOKEN')
+                return null
+            }
+
+            logger.info(`${email} 使用 refresh_token 无感续期成功`, 'TOKEN', '🔄')
+            return session
+        } catch (error) {
+            const status = error.response?.status
+            logger.warn(`${email} 使用 refresh_token 续期失败${status ? ` (${status})` : ''}: ${error.message}`, 'TOKEN')
+            return null
+        }
+    }
+
+    /**
+     * 验证令牌是否有效（结构完整且未过期）
      * @param {string} token - JWT令牌
      * @returns {Object|null} 解码后的令牌信息或null
      */
@@ -95,6 +284,34 @@ class TokenManager {
             logger.error('令牌验证失败', 'TOKEN', '', error)
             return null
         }
+    }
+
+    /**
+     * 判断访问令牌是否为新版 v2 access_token（包含 type: 'access_token'）。
+     * 旧版 v1 signin 签发的 209 字符 JWT 无 type 字段，会被 v2 接口返回 401 拒绝。
+     * @param {string} token
+     * @returns {boolean}
+     */
+    isV2AccessToken(token) {
+        const decoded = this.validateToken(token)
+        return Boolean(decoded && decoded.type === 'access_token')
+    }
+
+    /**
+     * 检查短效 access_token 是否已过期或即将在 bufferSeconds 秒内过期
+     * @param {string} token - JWT访问令牌
+     * @param {number} [bufferSeconds=120] - 提前刷新缓冲秒数（默认2分钟）
+     * @returns {boolean} 是否需要刷新
+     */
+    isAccessTokenExpiringSoon(token, bufferSeconds = 120) {
+        const decoded = this.validateToken(token)
+        if (!decoded) return true
+        // 旧版 v1 JWT 无 type 字段，v2 接口会 401 拒绝，强制触发刷新
+        if (decoded.type && decoded.type !== 'access_token') return true
+        if (!decoded.type) return true
+
+        const now = Math.floor(Date.now() / 1000)
+        return decoded.exp - now < bufferSeconds
     }
 
     /**
@@ -128,30 +345,46 @@ class TokenManager {
 
     /**
      * 刷新单个账户的令牌
-     * @param {Object} account - 账户对象 {email, password, token, expires}
+     * 优先用 30 天有效的 refreshToken 无感续期；失败或无 refreshToken 时自动回退到 v2 密码登录。
+     * @param {Object} account - 账户对象 {email, password, token, expires, refreshToken, refreshExpires}
      * @returns {Promise<Object|null>} 更新后的账户对象或null
      */
     async refreshToken(account) {
         try {
-            const newToken = await this.login(account.email, account.password, account)
-            if (!newToken) {
-                return null
+            let session = null
+
+            // 1. 优先尝试 refresh_token 无感续期
+            if (account.refreshToken && this.validateToken(account.refreshToken)) {
+                session = await this.refreshByRefreshToken(account.refreshToken, account)
             }
 
-            const decoded = this.validateToken(newToken)
-            if (!decoded) {
-                logger.error(`刷新后的令牌无效: ${account.email}`, 'TOKEN')
+            // 2. 无有效 refresh_token 或续期失败时，回退密码登录
+            if (!session) {
+                if (!account.email || !account.password) {
+                    logger.error(`账户 ${account.email || 'unknown'} 缺少登录凭据，无法刷新令牌`, 'TOKEN')
+                    return null
+                }
+                session = await this.loginSession(account.email, account.password, account)
+            }
+
+            if (!session || !session.token) {
                 return null
             }
 
             const updatedAccount = {
                 ...account,
-                token: newToken,
-                expires: decoded.exp
+                token: session.token,
+                expires: session.expires,
+                refreshToken: session.refreshToken || account.refreshToken || null,
+                refreshExpires: session.refreshExpires || account.refreshExpires || null
             }
 
-            const remainingHours = this.getTokenRemainingHours(newToken)
-            logger.success(`令牌刷新成功: ${account.email} (有效期: ${remainingHours}小时)`, 'TOKEN')
+            const remainingMinutes = Math.max(0, Math.round((session.expires - Math.floor(Date.now() / 1000)) / 60))
+            const refreshHours = updatedAccount.refreshToken ? this.getTokenRemainingHours(updatedAccount.refreshToken) : -1
+            logger.success(
+                `令牌刷新成功: ${account.email} (access剩余: ${remainingMinutes}分钟${refreshHours >= 0 ? `, refresh剩余: ${refreshHours}小时` : ''})`,
+                'TOKEN'
+            )
 
             return updatedAccount
         } catch (error) {
@@ -168,9 +401,10 @@ class TokenManager {
      * @returns {Promise<Object>} 刷新结果 {refreshed: Array, failed: Array}
      */
     async batchRefreshTokens(accounts, thresholdHours = 24, onEachRefresh = null) {
-        const needsRefresh = accounts.filter(account =>
-            this.isTokenExpiringSoon(account.token, thresholdHours)
-        )
+        const needsRefresh = accounts.filter(account => {
+            const checkToken = account.refreshToken || account.token
+            return this.isTokenExpiringSoon(checkToken, thresholdHours) || this.isAccessTokenExpiringSoon(account.token, 120)
+        })
 
         if (needsRefresh.length === 0) {
             logger.info('没有需要刷新的令牌', 'TOKEN')
@@ -211,6 +445,8 @@ class TokenManager {
 
     /**
      * 获取健康的令牌统计信息
+     * 对于新版双令牌账户，只要 refreshToken 未过期且距离到期超过 6 小时即视为会话有效（valid），
+     * 避免短效 15 分钟 access_token 导致全部账户被误判为 expiringSoon。
      * @param {Array} accounts - 账户列表
      * @returns {Object} 统计信息
      */
@@ -224,12 +460,13 @@ class TokenManager {
         }
 
         accounts.forEach(account => {
-            if (!account.token) {
+            const sessionToken = account.refreshToken || account.token
+            if (!sessionToken) {
                 stats.invalid++
                 return
             }
 
-            const decoded = this.validateToken(account.token)
+            const decoded = this.validateToken(sessionToken)
             if (!decoded) {
                 stats.invalid++
                 return
@@ -238,7 +475,7 @@ class TokenManager {
             const now = Math.floor(Date.now() / 1000)
             if (decoded.exp <= now) {
                 stats.expired++
-            } else if (this.isTokenExpiringSoon(account.token, 6)) {
+            } else if (this.isTokenExpiringSoon(sessionToken, 6)) {
                 stats.expiringSoon++
             } else {
                 stats.valid++

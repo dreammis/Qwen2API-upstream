@@ -402,7 +402,9 @@ const getAllAccounts = async () => {
         email: keys[index].replace('user:', ''),
         password: accountData.password || '',
         token: accountData.token || '',
-        expires: accountData.expires || '',
+        expires: accountData.expires ? Number(accountData.expires) || accountData.expires : '',
+        refreshToken: accountData.refreshToken || null,
+        refreshExpires: accountData.refreshExpires ? Number(accountData.refreshExpires) || null : null,
         proxy: accountData.proxy || null,
         stats,
         statsHistory
@@ -427,7 +429,7 @@ const setAccount = async (key, value) => {
   try {
     const client = await ensureConnection()
 
-    const { password, token, expires, proxy, stats, statsHistory } = value
+    const { password, token, expires, refreshToken, refreshExpires, proxy, stats, statsHistory } = value
 
     // 仅写入显式传入的字段——HSET 不影响其他字段，保留 MERGE 语义
     // 这样 partial save（token refresh / proxy update）不会清零 daily stats
@@ -435,6 +437,8 @@ const setAccount = async (key, value) => {
     if (password !== undefined) payload.password = password || ''
     if (token !== undefined) payload.token = token || ''
     if (expires !== undefined) payload.expires = expires || ''
+    if (refreshToken !== undefined) payload.refreshToken = refreshToken || ''
+    if (refreshExpires !== undefined) payload.refreshExpires = refreshExpires || ''
     if (proxy !== undefined) payload.proxy = proxy || ''
     if (stats !== undefined) payload.stats = JSON.stringify(stats)
     if (statsHistory !== undefined) payload.statsHistory = JSON.stringify(statsHistory)

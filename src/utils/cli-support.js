@@ -35,12 +35,16 @@ function getAccountCliState(account, rotatorRecord = {}, now = Date.now()) {
   const cliUnavailableReason = account.cli_unavailable_reason || null
   const cli = getCliAvailability(account)
 
+  // 新版 v2 认证下 access_token 仅 15 分钟有效，由 refreshToken（30 天）自动无感续期。
+  // 面板健康度优先看 refreshExpires；老数据无 refreshExpires 时回退到 expires。
+  const effectiveExpires = Number(account.refreshExpires) || Number(account.expires) || 0
+
   let kind = 'active'
   if (cooldownEndsAt && now < cooldownEndsAt) {
     kind = 'cooldown'
   } else if (lastErrorAt && (now - lastErrorAt) < WARN_WINDOW_MS) {
     kind = 'warn'
-  } else if (account.expires && (account.expires * 1000 - now) < TOKEN_EXPIRING_MS) {
+  } else if (effectiveExpires && (effectiveExpires * 1000 - now) < TOKEN_EXPIRING_MS) {
     kind = 'token_expiring'
   }
 

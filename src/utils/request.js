@@ -338,10 +338,14 @@ const externalizeOversizedAgentContext = async (
  * @returns {Promise<Object>} 响应结果
  */
 const sendChatRequest = async (body, options = {}) => {
-    // 获取可用的账户（包含 proxy 等完整字段）
+    // 获取可用的账户（包含 proxy 等完整字段）；v2 access_token 仅 15 分钟有效，发请求前按需无感续期
     const currentAccount = options.currentAccount?.token
-        ? options.currentAccount
-        : accountManager.getAccount()
+        ? (typeof accountManager.ensureValidToken === 'function'
+            ? await accountManager.ensureValidToken(options.currentAccount)
+            : options.currentAccount)
+        : (typeof accountManager.getFreshAccount === 'function'
+            ? await accountManager.getFreshAccount()
+            : accountManager.getAccount())
     const currentToken = currentAccount ? currentAccount.token : null
 
     if (!currentToken) {

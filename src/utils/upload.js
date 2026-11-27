@@ -9,7 +9,7 @@ const { buildRequestHeaders } = require('./header-profile')
 // 配置常量
 const UPLOAD_CONFIG = {
     get stsTokenUrl() {
-        return `${getChatBaseUrl()}/api/v1/files/getstsToken`
+        return `${getChatBaseUrl()}/api/v2/files/getstsToken`
     },
     maxRetries: 3,
     timeout: 30000,

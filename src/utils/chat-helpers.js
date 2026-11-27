@@ -166,7 +166,9 @@ const normalizeMediaContentItem = async (item, imgCacheManager) => {
         }
 
         const buffer = Buffer.from(base64Content, 'base64')
-        const uploadAccount = accountManager.getAccount()
+        const uploadAccount = typeof accountManager.getFreshAccount === 'function'
+            ? await accountManager.getFreshAccount()
+            : accountManager.getAccount()
         const uploadResult = await uploadFileToQwenOss(buffer, filename, uploadAccount ? uploadAccount.token : null, uploadAccount)
 
         if (!uploadResult || uploadResult.status !== 200) {

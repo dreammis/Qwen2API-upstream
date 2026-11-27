@@ -5,7 +5,7 @@ const accountManager = require('../utils/account')
 const { logger } = require('../utils/logger')
 const { JwtDecode } = require('../utils/tools')
 const { adminKeyVerify } = require('../middlewares/authorization')
-const { deleteAccount, saveAccounts } = require('../utils/setting')
+const { deleteAccount } = require('../utils/setting')
 const { parseAccountLine } = require('../utils/account-parser')
 const { isValidProxyUrl } = require('../utils/proxy-helper')
 const { DEFAULT_CLI_QUOTA_LIMIT, getAccountCliState } = require('../utils/cli-support')
@@ -188,13 +188,25 @@ const processBatchAccountItem = async (task, account) => {
   updateBatchTaskMessage(task)
 
   try {
-    const authToken = await accountManager.login(email, password, proxy)
+    const session = typeof accountManager.loginSession === 'function'
+      ? await accountManager.loginSession(email, password, proxy)
+      : null
+    const authToken = session ? session.token : await accountManager.login(email, password, proxy)
     if (!authToken) {
       throw new Error('登录失败')
     }
 
     const decoded = JwtDecode(authToken)
-    const saved = await accountManager.addAccountWithToken(email, password, authToken, decoded.exp, proxy)
+    const expires = session?.expires || decoded.exp
+    const saved = await accountManager.addAccountWithToken(
+      email,
+      password,
+      authToken,
+      expires,
+      proxy,
+      session?.refreshToken || null,
+      session?.refreshExpires || null
+    )
     if (!saved) {
       throw new Error('保存失败')
     }
@@ -305,7 +317,10 @@ router.get('/getAllAccounts', adminKeyVerify, async (req, res) => {
         email: account.email,
         password: account.password,
         token: maskAccountToken(account.token),
-        expires: account.expires,
+        // 新版双令牌下优先返回 refresh_token 有效期（30天），避免面板误报 15 分钟即过期
+        expires: account.refreshExpires || account.expires,
+        accessExpires: account.expires,
+        refreshExpires: account.refreshExpires || null,
         proxy: account.proxy ?? null
       }
     })
@@ -353,15 +368,27 @@ router.post('/setAccount', adminKeyVerify, async (req, res) => {
       return res.status(409).json({ error: '账号已存在' })
     }
 
-    const authToken = await accountManager.login(email, password, normalizedProxy)
+    const session = typeof accountManager.loginSession === 'function'
+      ? await accountManager.loginSession(email, password, normalizedProxy)
+      : null
+    const authToken = session ? session.token : await accountManager.login(email, password, normalizedProxy)
     if (!authToken) {
       return res.status(401).json({ error: '登录失败' })
     }
     // 解析JWT
     const decoded = JwtDecode(authToken)
-    const expires = decoded.exp
+    const expires = session?.expires || decoded.exp
 
-    const success = await saveAccounts(email, password, authToken, expires, normalizedProxy)
+    // 直接写入本次登录拿到的双令牌，避免 saveAccounts 内部再次重复登录触发限流
+    const success = await accountManager.addAccountWithToken(
+      email,
+      password,
+      authToken,
+      expires,
+      normalizedProxy,
+      session?.refreshToken || null,
+      session?.refreshExpires || null
+    )
 
     if (success) {
       res.status(200).json({

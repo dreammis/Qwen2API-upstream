@@ -123,6 +123,12 @@ const invalidateProxyAgent = (url) => {
 const getChatBaseUrl = () => config.qwenChatProxyUrl
 
 /**
+ * Get Auth API base URL (v2 auth domain).
+ * @returns {string}
+ */
+const getAuthBaseUrl = () => config.qwenAuthProxyUrl || 'https://auth.qwen.ai'
+
+/**
  * Get CLI API base URL.
  * @returns {string}
  */
@@ -163,6 +169,7 @@ module.exports = {
     getProxyAgent,
     invalidateProxyAgent,
     getChatBaseUrl,
+    getAuthBaseUrl,
     getCliBaseUrl,
     applyProxyToAxiosConfig,
     applyProxyToFetchOptions,

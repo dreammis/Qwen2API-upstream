@@ -722,7 +722,9 @@ const uploadMultipartMediaFile = async (file, mediaType) => {
 
     const fallbackExtension = mediaType === 'video' ? 'mp4' : 'png'
     const originalFilename = file.originalname || `upload.${fallbackExtension}`
-    const uploadAccount = accountManager.getAccount()
+    const uploadAccount = typeof accountManager.getFreshAccount === 'function'
+        ? await accountManager.getFreshAccount()
+        : accountManager.getAccount()
     const uploadResult = await uploadFileToQwenOss(file.buffer, originalFilename, uploadAccount ? uploadAccount.token : null, uploadAccount)
 
     if (!uploadResult || uploadResult.status !== 200) {
@@ -756,7 +758,9 @@ const normalizeInlineMediaItem = async (value, mediaType) => {
     const mimeType = matchedDataURI[1]
     const base64Content = matchedDataURI[2]
     const fileExtension = mimeType?.split('/')[1] || (mediaType === 'video' ? 'mp4' : 'png')
-    const uploadAccount = accountManager.getAccount()
+    const uploadAccount = typeof accountManager.getFreshAccount === 'function'
+        ? await accountManager.getFreshAccount()
+        : accountManager.getAccount()
     const uploadResult = await uploadFileToQwenOss(Buffer.from(base64Content, 'base64'), `upload.${fileExtension}`, uploadAccount ? uploadAccount.token : null, uploadAccount)
 
     if (!uploadResult || uploadResult.status !== 200) {
@@ -1215,8 +1219,10 @@ const resolveVideoResultContentUrl = async (responseStream, token, chatID) => {
  */
 const generateImageVideoResult = async (payload) => {
     const { model, messages, size, chat_type } = payload
-    // 一次取出账户对象，确保 token 与 proxy 走同一个账号
-    const account = accountManager.getAccount()
+    // 一次取出账户对象并确保短效 access_token 未过期，确保 token 与 proxy 走同一个账号
+    const account = typeof accountManager.getFreshAccount === 'function'
+        ? await accountManager.getFreshAccount()
+        : accountManager.getAccount()
     const token = account ? account.token : null
 
     try {
@@ -1333,6 +1339,10 @@ const generateImageVideoResult = async (payload) => {
             }
         }
 
+        const newChatType = reqBody.messages[0].chat_type
+        const upstreamStream = newChatType === 't2i' || newChatType === 'image_edit'
+        reqBody.stream = upstreamStream
+
         const chatBaseUrl = getChatBaseUrl()
         const proxyAgent = getProxyAgent(account)
         // Antidetect: per-account fingerprint headers replace static block
@@ -1344,18 +1354,13 @@ const generateImageVideoResult = async (payload) => {
             ssxmodItna2: ssxmod.ssxmod_itna2,
             accept: upstreamStream ? 'application/json, text/plain, */*' : 'application/json',
             extra: {
-                'authorization': `Bearer ${token}`,
-                'bx-v': '2.5.36'
+                'bx-v': '2.5.37'
             }
         })
 
         logger.info('发送图片视频请求', 'CHAT')
         logger.info(`选择图片: ${selectedImageList[selectedImageList.length - 1] || '未选择图片，切换生成图/视频模式'}`, 'CHAT')
         logger.info(`使用提示: ${reqBody.messages[0].content}`, 'CHAT')
-
-        const newChatType = reqBody.messages[0].chat_type
-        const upstreamStream = newChatType === 't2i' || newChatType === 'image_edit'
-        reqBody.stream = upstreamStream
 
         logger.info(`图片视频流策略: upstream=${upstreamStream} downstream=${payload.stream === true}`, 'CHAT')
 

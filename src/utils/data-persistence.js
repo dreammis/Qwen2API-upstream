@@ -262,6 +262,8 @@ class DataPersistence {
       if (accountData.password !== undefined) merged.password = accountData.password
       if (accountData.token !== undefined) merged.token = accountData.token
       if (accountData.expires !== undefined) merged.expires = accountData.expires
+      if (accountData.refreshToken !== undefined) merged.refreshToken = accountData.refreshToken
+      if (accountData.refreshExpires !== undefined) merged.refreshExpires = accountData.refreshExpires
       if (accountData.proxy !== undefined) merged.proxy = accountData.proxy ?? null
       if (accountData.stats !== undefined) merged.stats = accountData.stats
       if (accountData.statsHistory !== undefined) merged.statsHistory = accountData.statsHistory
@@ -304,6 +306,8 @@ class DataPersistence {
         password: account.password,
         token: account.token,
         expires: account.expires,
+        refreshToken: account.refreshToken ?? undefined,
+        refreshExpires: account.refreshExpires ?? undefined,
         proxy: account.proxy ?? null,
         stats: account.stats ?? undefined,
         statsHistory: account.statsHistory ?? undefined,

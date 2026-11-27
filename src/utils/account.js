@@ -4,6 +4,7 @@ const TokenManager = require('./token-manager')
 const AccountRotator = require('./account-rotator')
 const { logger } = require('./logger')
 const { generateDeterministicFingerprint } = require('./fingerprint')
+const { jitter } = require('./tools')
 
 /**
  * 默认 daily stats 结构。返回新对象，调用方安全修改
@@ -116,6 +117,9 @@ class Account {
         this.cliRequestNumberInterval = null
         this.cliDailyResetInterval = null
 
+        // 按邮箱去重的按需令牌刷新锁，防止高并发请求重复打向 auth.qwen.ai
+        this._tokenRefreshPromises = new Map()
+
         // Keep the init promise so debug methods can await readiness
         this._initPromise = this._initialize()
     }
@@ -227,21 +231,21 @@ class Account {
      * @private
      */
     async _loginEnvironmentAccounts() {
-        const loginPromises = this.accountTokens.map(async (account) => {
+        for (let i = 0; i < this.accountTokens.length; i++) {
+            const account = this.accountTokens[i]
             if (!account.token && account.email && account.password) {
-                const token = await this.tokenManager.login(account.email, account.password, account)
-                if (token) {
-                    const decoded = this.tokenManager.validateToken(token)
-                    if (decoded) {
-                        account.token = token
-                        account.expires = decoded.exp
-                    }
+                const session = await this.tokenManager.loginSession(account.email, account.password, account)
+                if (session && session.token) {
+                    account.token = session.token
+                    account.expires = session.expires
+                    account.refreshToken = session.refreshToken || null
+                    account.refreshExpires = session.refreshExpires || null
+                }
+                if (i + 1 < this.accountTokens.length) {
+                    await this._delay(jitter(350))
                 }
             }
-            return account
-        })
-
-        this.accountTokens = await Promise.all(loginPromises)
+        }
     }
 
     /**
@@ -438,30 +442,62 @@ class Account {
 
     /**
      * 验证和清理无效令牌
+     * 新版 v2 认证签发的 access_token 带 type='access_token'（15 分钟有效）及 refresh_token（30 天有效）。
+     * 启动时若令牌已过期或为旧版 v1 令牌，优先用 refreshToken 无感续期，否则回退 v2 密码登录并落盘持久化。
      * @private
      */
     async _validateAndCleanTokens() {
         const validAccounts = []
+        const refreshedAccounts = []
 
-        for (const account of this.accountTokens) {
-            if (account.token && this.tokenManager.validateToken(account.token)) {
+        for (let i = 0; i < this.accountTokens.length; i++) {
+            const account = this.accountTokens[i]
+            if (account.token && this.tokenManager.isV2AccessToken(account.token)) {
                 validAccounts.push(account)
-            } else if (account.email && account.password) {
-                // 尝试重新登录
-                logger.info(`令牌无效，尝试重新登录: ${account.email}`, 'TOKEN', '🔄')
-                const newToken = await this.tokenManager.login(account.email, account.password, account)
-                if (newToken) {
-                    const decoded = this.tokenManager.validateToken(newToken)
-                    if (decoded) {
-                        account.token = newToken
-                        account.expires = decoded.exp
-                        validAccounts.push(account)
-                    }
-                }
+                continue
+            }
+
+            const hasRefreshToken = Boolean(account.refreshToken && this.tokenManager.validateToken(account.refreshToken))
+            const hasCredentials = Boolean(account.email && account.password)
+            if (!hasRefreshToken && !hasCredentials) {
+                continue
+            }
+
+            logger.info(
+                `令牌${account.token ? '已过期或为旧版格式' : '缺失'}，尝试${hasRefreshToken ? '无感续期' : '重新登录'}: ${account.email}`,
+                'TOKEN',
+                '🔄'
+            )
+
+            let updatedAccount = await this.tokenManager.refreshToken(account)
+            // 偶发网络/限流抖动时短暂退避重试一次，避免启动丢账号
+            if (!updatedAccount && hasCredentials) {
+                await this._delay(jitter(1500))
+                updatedAccount = await this.tokenManager.refreshToken(account)
+            }
+
+            if (updatedAccount && updatedAccount.token) {
+                Object.assign(account, {
+                    token: updatedAccount.token,
+                    expires: updatedAccount.expires,
+                    refreshToken: updatedAccount.refreshToken || null,
+                    refreshExpires: updatedAccount.refreshExpires || null
+                })
+                validAccounts.push(account)
+                refreshedAccounts.push(account)
+            }
+
+            // 错峰间隔，避免 20 个账号在启动瞬间并发登录触发 auth.qwen.ai 限流
+            if (i + 1 < this.accountTokens.length) {
+                await this._delay(jitter(350))
             }
         }
 
         this.accountTokens = validAccounts
+
+        if (refreshedAccounts.length > 0 && config.dataSaveMode !== 'none') {
+            await this._saveUpdatedAccounts(refreshedAccounts)
+        }
     }
 
 
@@ -478,10 +514,12 @@ class Account {
 
         logger.info('开始自动刷新令牌...', 'TOKEN', '🔄')
 
-        // 获取需要刷新的账户
-        const needsRefresh = this.accountTokens.filter(account =>
-            this.tokenManager.isTokenExpiringSoon(account.token, thresholdHours)
-        )
+        // 获取需要刷新的账户：refreshToken 快过期、或短效 access_token 即将过期/失效
+        const needsRefresh = this.accountTokens.filter(account => {
+            const sessionToken = account.refreshToken || account.token
+            return this.tokenManager.isTokenExpiringSoon(sessionToken, thresholdHours)
+                || this.tokenManager.isAccessTokenExpiringSoon(account.token, 120)
+        })
 
         if (needsRefresh.length === 0) {
             logger.info('没有需要刷新的令牌', 'TOKEN')
@@ -509,6 +547,8 @@ class Account {
                         password: updatedAccount.password,
                         token: updatedAccount.token,
                         expires: updatedAccount.expires,
+                        refreshToken: updatedAccount.refreshToken || null,
+                        refreshExpires: updatedAccount.refreshExpires || null,
                         proxy: updatedAccount.proxy ?? account.proxy ?? null
                     })
 
@@ -538,6 +578,99 @@ class Account {
 
         logger.success(`令牌刷新完成: 成功 ${successCount} 个，失败 ${failedCount} 个`, 'TOKEN')
         return successCount
+    }
+
+    /**
+     * 确保指定账户持有未过期的有效 v2 access_token。
+     * 因 Qwen v2 access_token 有效期仅 15 分钟，请求前按需检查并在剩余不足 bufferSeconds 时
+     * 通过 per-email 去重锁无感续期（优先 refresh_token，失败回退密码登录）。
+     * @param {Object|null} account - 账户对象
+     * @param {number} [bufferSeconds=120] - 提前刷新缓冲秒数
+     * @returns {Promise<Object|null>} 持有有效令牌的账户对象或 null
+     */
+    async ensureValidToken(account, bufferSeconds = 120) {
+        if (!account) return null
+
+        // 快速路径：有效 v2 access_token 且未进入缓冲期，零网络开销直接返回
+        if (account.token && !this.tokenManager.isAccessTokenExpiringSoon(account.token, bufferSeconds)) {
+            return account
+        }
+
+        const managedAccount = account.email
+            ? this.accountTokens.find(acc => acc.email === account.email)
+            : null
+
+        // 非托管账户（如单测或外部注入的临时账户对象）：只要未过期就放行，避免破坏调用方
+        if (!managedAccount) {
+            if (account.token && this.tokenManager.validateToken(account.token)) {
+                return account
+            }
+            return account.token ? account : null
+        }
+
+        const email = managedAccount.email
+        let refreshPromise = this._tokenRefreshPromises.get(email)
+        if (!refreshPromise) {
+            refreshPromise = this.refreshAccountToken(email)
+                .finally(() => {
+                    this._tokenRefreshPromises.delete(email)
+                })
+            this._tokenRefreshPromises.set(email, refreshPromise)
+        }
+
+        const refreshed = await refreshPromise
+        const latest = this.accountTokens.find(acc => acc.email === email) || managedAccount
+
+        if (refreshed && latest?.token) {
+            return latest
+        }
+
+        // 若刷新失败但现有 access_token 仍在有效期内，允许继续完成本次请求
+        if (latest?.token && this.tokenManager.isV2AccessToken(latest.token)) {
+            return latest
+        }
+
+        return null
+    }
+
+    /**
+     * 异步获取下一个持有新鲜有效 access_token 的账户对象。
+     * 若当前轮询账户刷新失败，会自动跳过并尝试下一个可用账户。
+     * @param {number} [bufferSeconds=120]
+     * @returns {Promise<Object|null>}
+     */
+    async getFreshAccount(bufferSeconds = 120) {
+        if (!this.isInitialized) {
+            logger.warn('账户管理器尚未初始化完成', 'ACCOUNT')
+            return null
+        }
+
+        if (this.accountTokens.length === 0) {
+            logger.error('没有可用的账户令牌', 'ACCOUNT')
+            return null
+        }
+
+        const maxTries = this.accountTokens.length
+        const triedEmails = new Set()
+
+        for (let i = 0; i < maxTries; i++) {
+            const candidate = this.getAccount()
+            if (!candidate) return null
+            if (candidate.email && triedEmails.has(candidate.email)) {
+                break
+            }
+            if (candidate.email) {
+                triedEmails.add(candidate.email)
+            }
+
+            const fresh = await this.ensureValidToken(candidate, bufferSeconds)
+            if (fresh && fresh.token) {
+                return fresh
+            }
+        }
+
+        logger.error('所有账户令牌均无法刷新或已失效', 'ACCOUNT')
+        return null
     }
 
     /**
@@ -612,6 +745,8 @@ class Account {
                     password: account.password,
                     token: account.token,
                     expires: account.expires,
+                    refreshToken: account.refreshToken ?? null,
+                    refreshExpires: account.refreshExpires ?? null,
                     proxy: account.proxy ?? null
                 })
             }
@@ -634,19 +769,30 @@ class Account {
 
         const updatedAccount = await this.tokenManager.refreshToken(account)
         if (updatedAccount) {
-            // 更新内存中的数据
+            // 就地更新原对象属性并同步到列表，保证外部持有的 account 引用和 accountRotator 也看到新令牌
+            Object.assign(account, {
+                token: updatedAccount.token,
+                expires: updatedAccount.expires,
+                refreshToken: updatedAccount.refreshToken ?? account.refreshToken ?? null,
+                refreshExpires: updatedAccount.refreshExpires ?? account.refreshExpires ?? null
+            })
+
             const index = this.accountTokens.findIndex(acc => acc.email === email)
             if (index !== -1) {
-                this.accountTokens[index] = updatedAccount
+                this.accountTokens[index] = account
             }
 
             // 保存到持久化存储
-            await this.dataPersistence.saveAccount(email, {
-                password: updatedAccount.password,
-                token: updatedAccount.token,
-                expires: updatedAccount.expires,
-                proxy: updatedAccount.proxy ?? account.proxy ?? null
-            })
+            if (config.dataSaveMode !== 'none') {
+                await this.dataPersistence.saveAccount(email, {
+                    password: account.password,
+                    token: account.token,
+                    expires: account.expires,
+                    refreshToken: account.refreshToken ?? null,
+                    refreshExpires: account.refreshExpires ?? null,
+                    proxy: account.proxy ?? null
+                })
+            }
 
             // 重置失败计数
             this.accountRotator.resetFailures(email)
@@ -707,13 +853,27 @@ class Account {
     }
 
     /**
-     * 用户登录（委托给 TokenManager）
+     * 用户登录获取完整双令牌会话（委托给 TokenManager）
+     * @param {string} email - 邮箱
+     * @param {string} password - 密码
+     * @param {string|null} [proxy] - 可选代理 URL
+     * @returns {Promise<{ token: string, expires: number, refreshToken: string|null, refreshExpires: number|null }|null>}
+     */
+    async loginSession(email, password, proxy) {
+        const accountLike = { email, ...(proxy ? { proxy } : {}) }
+        ensureAccountFingerprint(accountLike)
+        return await this.tokenManager.loginSession(email, password, accountLike)
+    }
+
+    /**
+     * 用户登录（委托给 TokenManager，向后兼容返回 access_token 字符串）
      * @param {string} email - 邮箱
      * @param {string} password - 密码
      * @returns {Promise<string|null>} 令牌或null
      */
     async login(email, password, proxy) {
-        const accountLike = proxy ? { proxy } : undefined
+        const accountLike = proxy ? { email, proxy } : { email }
+        ensureAccountFingerprint(accountLike)
         return await this.tokenManager.login(email, password, accountLike)
     }
 
@@ -817,24 +977,23 @@ class Account {
                 return false
             }
 
-            // 尝试登录获取令牌
-            const token = await this.tokenManager.login(email, password, proxy ? { proxy } : undefined)
-            if (!token) {
+            // 尝试登录获取双令牌会话
+            const accountHint = { email, ...(proxy ? { proxy } : {}) }
+            ensureAccountFingerprint(accountHint)
+            const session = await this.tokenManager.loginSession(email, password, accountHint)
+            if (!session || !session.token) {
                 logger.error(`账户 ${email} 登录失败，无法添加`, 'ACCOUNT')
-                return false
-            }
-
-            const decoded = this.tokenManager.validateToken(token)
-            if (!decoded) {
-                logger.error(`账户 ${email} 令牌无效，无法添加`, 'ACCOUNT')
                 return false
             }
 
             const newAccount = {
                 email,
                 password,
-                token,
-                expires: decoded.exp,
+                token: session.token,
+                expires: session.expires,
+                refreshToken: session.refreshToken || null,
+                refreshExpires: session.refreshExpires || null,
+                fingerprint: accountHint.fingerprint,
                 proxy: (typeof proxy === 'string' && proxy.trim()) ? proxy.trim() : null,
                 stats: createDefaultStats()
             }
@@ -877,7 +1036,7 @@ class Account {
      * @param {string|null} [proxy] - 账号专属代理 URL
      * @returns {Promise<boolean>} 添加是否成功
      */
-    async addAccountWithToken(email, password, token, expires, proxy = null) {
+    async addAccountWithToken(email, password, token, expires, proxy = null, refreshToken = null, refreshExpires = null) {
         try {
             // 检查账户是否已存在
             const existingAccount = this.accountTokens.find(acc => acc.email === email)
@@ -891,9 +1050,12 @@ class Account {
                 password,
                 token,
                 expires,
+                refreshToken: refreshToken || null,
+                refreshExpires: refreshExpires || null,
                 proxy: (typeof proxy === 'string' && proxy.trim()) ? proxy.trim() : null,
                 stats: createDefaultStats()
             }
+            ensureAccountFingerprint(newAccount)
 
             // 添加到内存
             this.accountTokens.push(newAccount)

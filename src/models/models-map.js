@@ -28,8 +28,10 @@ const getLatestModels = async (force = false) => {
     }
 
     const chatBaseUrl = getChatBaseUrl()
-    // 一次取出账户对象，token 与 proxy 走同一个账号，避免 round-robin 错位
-    const account = accountManager.getAccount()
+    // 一次取出账户对象并确保短效 access_token 未过期，token 与 proxy 走同一个账号，避免 round-robin 错位
+    const account = typeof accountManager.getFreshAccount === 'function'
+        ? await accountManager.getFreshAccount()
+        : accountManager.getAccount()
     const proxyAgent = getProxyAgent(account)
 
     // Antidetect: per-account fingerprint headers replace static block
@@ -56,7 +58,10 @@ const getLatestModels = async (force = false) => {
     }
 
     fetchPromise = axios.get(`${chatBaseUrl}/api/models`, requestConfig).then(response => {
-        cachedModels = response.data.data
+        const list = Array.isArray(response.data?.data)
+            ? response.data.data
+            : (Array.isArray(response.data?.data?.data) ? response.data.data.data : [])
+        cachedModels = list
         cachedModelsAt = Date.now()
         fetchPromise = null
         return cachedModels

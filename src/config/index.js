@@ -45,7 +45,10 @@ const config = {
     maxLogFiles: parseInt(process.env.MAX_LOG_FILES) || 5,
     // 自定义反代URL配置
     qwenChatProxyUrl: process.env.QWEN_CHAT_PROXY_URL || "https://chat.qwen.ai",
+    qwenAuthProxyUrl: process.env.QWEN_AUTH_PROXY_URL || "https://auth.qwen.ai",
     qwenCliProxyUrl: process.env.QWEN_CLI_PROXY_URL || "https://portal.qwen.ai",
+    // chat.qwen.ai 前端版本号（FE Version 头，可通过环境变量热更新）
+    qwenWebVersion: process.env.QWEN_WEB_VERSION || "0.3.54",
     // 代理配置
     proxyUrl: process.env.PROXY_URL || null,
     // CLI 账户初始化开关（OAuth 设备授权流程需要人工确认，默认关闭避免初始化失败刷屏）
